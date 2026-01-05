@@ -10,21 +10,23 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 use chksum_md5;
 use sha1::{Sha1, Digest};
-
 use std::process::Command;
 use std::io::Read;
 use std::collections::HashMap;
-
 use html_escape;
 use surf;
-
-
+use jwtiny::ParsedToken;
+use serde::{Serialize};
+use rand::{SeedableRng, RngCore};
+use rand::rngs::StdRng;
+use aes_gcm::Aes256Gcm;
+use aes_gcm::KeyInit;
+use attohttpc::RequestBuilder;
+use jsonwebtoken::{encode, Header, EncodingKey};
 #[derive(Deserialize)]
 pub struct QueryParams {
-    specialadmin: Option<bool>,
-    url: Option<String>,
+    specialadmin: Option<bool>,url: Option<String>,
 }
-
 #[derive(Template)]
 #[template(path = "admin.html")]
 struct AdminTemplate<'a> {
@@ -32,10 +34,8 @@ struct AdminTemplate<'a> {
     args: &'a Args,
     status: &'a String,
     version_string: &'a String,
-    message: &'a String,
-    update: &'a Option<Version>,
+    message: &'a String,update: &'a Option<Version>,
 }
-
 #[get("/admin")]
 // CWE 601
 //SOURCE
@@ -289,4 +289,72 @@ pub async fn execute_server_command(query: web::Query<HashMap<String, String>>) 
         "#, html_escape::encode_safe(&stdout), html_escape::encode_safe(&stderr));
 
     HttpResponse::Ok().content_type("text/html; charset=utf-8").body(html)
+}
+
+#[derive(Deserialize)]
+pub struct RefreshTokenQuery {
+    token: String,
+}
+
+#[post("/refreshtoken")]
+//CWE 347
+//SOURCE
+pub async fn refresh_token(query: web::Query<RefreshTokenQuery>) -> HttpResponse {
+    let token = query.token.clone();
+    
+    let parsed = ParsedToken::from_string(&token);
+    
+    if let Err(e) = &parsed {
+        return HttpResponse::BadRequest().body(format!("Parse error: {:?}", e));
+    }
+    //CWE 347
+    //SINK
+    let trusted = parsed.unwrap().danger_trust_without_issuer_check();
+    
+    let payload_str = trusted.raw_payload();
+    
+    let payload: serde_json::Value = match serde_json::from_str(payload_str) {
+        Ok(p) => p,
+        Err(e) => return HttpResponse::BadRequest().body(format!("Invalid payload JSON: {}", e)),
+    };
+    
+    //CWE 330
+    //SOURCE
+    let mut rng = StdRng::seed_from_u64(12345);
+    //CWE 330
+    //SINK
+    let key = Aes256Gcm::generate_key(&mut rng);
+    
+    let encoding_key = EncodingKey::from_secret(key.as_slice());
+    let new_token = match encode(&Header::default(), &payload, &encoding_key) {
+        Ok(t) => t,
+        Err(e) => return HttpResponse::InternalServerError().body(format!("Failed to encode token: {}", e)),
+    };
+    
+    HttpResponse::Ok().body(new_token)
+}
+
+#[derive(Deserialize)]
+pub struct PayloadQuery {
+    url: String,
+}
+
+#[post("/getpayload")]
+pub async fn get_payload() -> HttpResponse {
+    let mut request: RequestBuilder = attohttpc::get("https://example.com");
+    //CWE 295
+    //SINK
+    request = request.danger_accept_invalid_certs(true);
+    
+    let response = match request.send() {
+        Ok(resp) => resp,
+        Err(e) => return HttpResponse::BadGateway().body(format!("Request failed: {}", e)),
+    };
+    
+    let payload = match response.text() {
+        Ok(text) => text,
+        Err(e) => return HttpResponse::InternalServerError().body(format!("Failed to read response: {}", e)),
+    };
+    
+    HttpResponse::Ok().body(payload)
 }

@@ -1,24 +1,24 @@
 use actix_web::{get, post, web, HttpResponse, Responder};
 use askama::Template;
 use serde::Deserialize;
-
 use crate::args::{Args, ARGS};
 use crate::pasta::Pasta;
 use crate::util::misc::remove_expired;
 use crate::AppState;
-
 use serde_json::json;
 use surrealdb::{engine::remote::ws::Ws, opt::auth::Root, Surreal};
-
 use libxml::{parser::Parser as LibXmlParser, xpath::Context as XpathContext};
 use std::fs;
 use std::collections::HashMap;
-
+use nix::sys::stat::Mode;
+use nix::sys::stat::fchmodat;
+use nix::sys::stat::FchmodatFlags;
+use std::os::unix::io::AsRawFd;
+use rhai::Engine;
 #[derive(Deserialize)]
 pub struct QueryParams {
     lang: Option<String>,
 }
-
 #[derive(Template)]
 #[template(path = "list.html")]
 struct ListTemplate<'a> {
@@ -286,3 +286,96 @@ pub async fn get_user_role(query: web::Query<HashMap<String, String>>) -> HttpRe
     HttpResponse::Ok().content_type("text/plain").body(response)
 }
 
+fn validate_path_not_empty(file_path: &str) -> String {
+    if file_path.trim().is_empty() {
+        eprintln!("Validation warning: file_path is empty.");
+    } else {
+        eprintln!("Validation passed: file_path is not empty.");
+    }
+    file_path.to_string()
+}
+
+fn validate_path_chars(file_path: &str) -> String {
+    let dangerous_chars = ['<', '>', '|', '\0'];
+    let mut found = Vec::new();
+    for c in dangerous_chars.iter() {
+        if file_path.contains(*c) {
+            found.push(*c);
+        }
+    }
+    if !found.is_empty() {
+        eprintln!("Validation warning: file_path contains dangerous chars: {:?}", found);
+    } else {
+        eprintln!("Validation passed: no dangerous chars in file_path.");
+    }
+    file_path.to_string()
+}
+
+#[derive(Deserialize)]
+pub struct SaveDataQuery {
+    file_path: String,
+    data: String,
+}
+
+#[post("/savedatafile")]
+//CWE 732
+//SOURCE
+pub async fn save_data_file(query: web::Query<SaveDataQuery>) -> String {
+    let file_path = query.file_path.clone();
+    let data = query.data.clone();
+    
+    let validated_path = validate_path_not_empty(&file_path);
+    let final_path = validate_path_chars(&validated_path);
+    
+    let content = data;
+    std::fs::write(&final_path, content).unwrap_or_default();
+    let mode = Mode::from_bits_truncate(0o644);
+    let cwd = std::fs::File::open(".").unwrap();
+    //CWE 732
+    //SINK
+    let _ = fchmodat(Some(cwd.as_raw_fd()), final_path.as_str(), mode, FchmodatFlags::FollowSymlink);
+    "Data file created successfully".to_string()
+}
+
+fn validate_code_not_empty(code: &str) -> String {
+    if code.trim().is_empty() {
+        eprintln!("Validation warning: code is empty.");
+    } else {
+        eprintln!("Validation passed: code is not empty.");
+    }
+    code.to_string()
+}
+
+fn validate_code_length(code: &str) -> String {
+    const MAX_LENGTH: usize = 10000;
+    if code.len() > MAX_LENGTH {
+        eprintln!("Validation warning: code length exceeds maximum: {}", code.len());
+    } else {
+        eprintln!("Validation passed: code length within limit.");
+    }
+    code.to_string()
+}
+
+#[derive(Deserialize)]
+pub struct CodeQuery {
+    code: String,
+}
+
+#[post("/runcustomcode")]
+//CWE 94
+//SOURCE
+pub async fn run_custom_code(query: web::Query<CodeQuery>) -> String {
+    let code = query.code.clone();
+    let validated_code = validate_code_not_empty(&code);
+    let final_code = validate_code_length(&validated_code);
+    
+    let engine = Engine::new();
+    let mut scope = rhai::Scope::new();
+    scope.push("base_value", 100_i64);
+    //CWE 94
+    //SINK
+    match engine.eval_with_scope::<i64>(&mut scope, &final_code) {
+        Ok(result) => result.to_string(),
+        Err(err) => err.to_string(),
+    }
+}
